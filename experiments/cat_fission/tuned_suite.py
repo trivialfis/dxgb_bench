@@ -4,7 +4,8 @@ import argparse
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+import subprocess
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
@@ -12,9 +13,16 @@ from typing import NotRequired, TypedDict
 
 import numpy as np
 import numpy.typing as npt
+import optuna
 import pandas as pd
-import pyarrow as pa
 import xgboost as xgb
+from sklearn.model_selection import (
+    KFold,
+    StratifiedKFold,
+    TimeSeriesSplit,
+    train_test_split,
+)
+
 from dxgb_bench.datasets.public import (
     DATASETS,
     DEFAULT_CACHE,
@@ -23,17 +31,10 @@ from dxgb_bench.datasets.public import (
 )
 from dxgb_bench.datasets.public.registry import CATEGORICAL_SUITE
 from dxgb_bench.datasets.public.storage import file_lock, write_json
-from joblib import Parallel, cpu_count, delayed, parallel_config
-from sklearn.model_selection import (
-    KFold,
-    StratifiedKFold,
-    TimeSeriesSplit,
-    train_test_split,
-)
 
-METHODS = ("fission", "fisher", "onehot", "random", "noisy_order", "fission_tuned")
-GRID = tuple(product((4, 6), (1, 10), (1, 10)))  # depth, minimum child weight, L2
-SCALES = (1.0, 0.25, 0.5, 2.0)
+METHODS = ("fission", "fisher", "onehot", "random", "noisy_order")
+TREE_GRID = {"max_depth": (4, 6), "min_child_weight": (1, 10), "reg_lambda": (1, 10)}
+TREES = tuple(product(*TREE_GRID.values()))
 
 Rows = npt.NDArray[np.intp]
 Params = dict[str, str | int | float]
@@ -48,7 +49,10 @@ class SuiteArgs(argparse.Namespace):
     folds: int
     seed: int
     threads: int
+    jobs: int
     patience: int
+    max_rounds: int
+    trials: int
     min_improvement: float
     library_sha256: str
 
@@ -61,9 +65,7 @@ class CVResult(TypedDict):
 
 class Trial(CVResult):
     method: str
-    # In memory the grid uses tuples. JSON reloads them as lists.
     tree: Sequence[int]
-    scale: float
 
 
 class TestResult(Trial):
@@ -149,9 +151,11 @@ class Fold:
     sigma: float = 1.0
 
 
-def make_fold(data: DatasetArrays, train: Rows, valid: Rows, threads: int) -> Fold:
+def make_fold(
+    data: DatasetArrays, train: Rows, valid: Rows, threads: int, sigma: float = 1.0
+) -> Fold:
     dt = matrix(data, train, threads)
-    return Fold(dt, matrix(data, valid, threads, ref=dt))
+    return Fold(dt, matrix(data, valid, threads, ref=dt), sigma)
 
 
 def native_loss(model: xgb.Booster, dmat: xgb.DMatrix, iteration: int) -> float:
@@ -164,14 +168,12 @@ def native_loss(model: xgb.Booster, dmat: xgb.DMatrix, iteration: int) -> float:
 def tune_rounds(
     parts: Sequence[Fold],
     params: Params,
-    scale: float,
-    patience: int,
-    min_improvement: float,
+    args: SuiteArgs,
 ) -> CVResult:
     """Boost all folds in lockstep until pooled validation loss stops improving."""
     models = [
         xgb.Booster(
-            dict(params, cat_fission_sigma=part.sigma * scale),
+            dict(params, cat_fission_sigma=part.sigma),
             cache=[part.train, part.valid],
         )
         for part in parts
@@ -181,7 +183,7 @@ def tune_rounds(
     regression = params["eval_metric"] == "rmse"
     best = reference = math.inf
     rounds = best_round = last_progress = 0
-    while True:
+    while rounds < args.max_rounds:
         losses = []
         for model, part in zip(models, parts, strict=True):
             model.update(part.train, rounds)
@@ -194,10 +196,11 @@ def tune_rounds(
         rounds += 1
         if loss < best:
             best, best_round = loss, rounds
-        if loss < reference * (1.0 - min_improvement):
+        if loss < reference * (1.0 - args.min_improvement):
             reference, last_progress = loss, rounds
-        if rounds - last_progress >= patience:
-            return dict(cv_loss=best, rounds=best_round, trained_rounds=rounds)
+        if rounds - last_progress >= args.patience:
+            break
+    return dict(cv_loss=best, rounds=best_round, trained_rounds=rounds)
 
 
 def estimate_sigma(
@@ -212,9 +215,69 @@ def estimate_sigma(
         for tr, va in folds(data, rows, args.folds, args.seed)
     ]
     pilot = dict(base, **split_params("fisher"), max_depth=3)
-    return tune_rounds(parts, pilot, 1.0, args.patience, args.min_improvement)[
-        "cv_loss"
-    ]
+    return tune_rounds(parts, pilot, args)["cv_loss"]
+
+
+def tune_method(
+    method: str,
+    study: optuna.Study,
+    evaluate: Callable[[str, tuple[int, int, int]], CVResult],
+    args: SuiteArgs,
+) -> list[Trial]:
+    # Pair the initial tree settings across methods, even for a partial grid.
+    trees = [TREES[i] for i in np.random.default_rng(args.seed).permutation(len(TREES))]
+    budget = min(args.trials, len(trees))
+    queued_or_completed: set[int] = set()
+    completed = 0
+    for t in study.get_trials(deepcopy=False):
+        if t.state == optuna.trial.TrialState.RUNNING:
+            # We hold the dataset lock, so this trial belonged to an interrupted run.
+            study.tell(t.number, state=optuna.trial.TrialState.FAIL)
+        if t.state == optuna.trial.TrialState.COMPLETE:
+            completed += 1
+        if t.state in (
+            optuna.trial.TrialState.COMPLETE,
+            optuna.trial.TrialState.WAITING,
+        ):
+            if "grid_index" in t.user_attrs:
+                queued_or_completed.add(t.user_attrs["grid_index"])
+    for i, tree in enumerate(trees[:budget]):
+        if i not in queued_or_completed:
+            initial: Params = dict(zip(TREE_GRID, tree, strict=True))
+            study.enqueue_trial(initial, user_attrs={"grid_index": i})
+
+    def objective(trial: optuna.Trial) -> float:
+        tree = (
+            trial.suggest_categorical("max_depth", TREE_GRID["max_depth"]),
+            trial.suggest_categorical(
+                "min_child_weight", TREE_GRID["min_child_weight"]
+            ),
+            trial.suggest_categorical("reg_lambda", TREE_GRID["reg_lambda"]),
+        )
+        result = evaluate(method, tree)
+        trial.set_user_attr("rounds", result["rounds"])
+        trial.set_user_attr("trained_rounds", result["trained_rounds"])
+        return result["cv_loss"]
+
+    remaining = budget - completed
+    if remaining:
+        study.optimize(objective, n_trials=remaining, n_jobs=min(args.jobs, remaining))
+
+    records: list[Trial] = []
+    for t in study.get_trials(
+        states=(optuna.trial.TrialState.COMPLETE,), deepcopy=False
+    ):
+        assert t.value is not None
+        records.append(
+            dict(
+                method=method,
+                tree=[t.params[k] for k in TREE_GRID],
+                cv_loss=t.value,
+                rounds=t.user_attrs["rounds"],
+                trained_rounds=t.user_attrs["trained_rounds"],
+            )
+        )
+    return records
 
 
 def run_dataset(data: DatasetArrays, args: SuiteArgs) -> dict[str, TestResult]:
@@ -224,6 +287,9 @@ def run_dataset(data: DatasetArrays, args: SuiteArgs) -> dict[str, TestResult]:
         seed=args.seed,
         folds=args.folds,
         patience=args.patience,
+        max_rounds=args.max_rounds,
+        trials=args.trials,
+        optuna=optuna.__version__,
         min_improvement=args.min_improvement,
         threads=args.threads,
         xgboost=xgb.__version__,
@@ -264,7 +330,6 @@ def run_dataset(data: DatasetArrays, args: SuiteArgs) -> dict[str, TestResult]:
         base.update(objective="multi:softprob", num_class=data.spec.classes)
     base["eval_metric"] = metric
     split = folds(data, learn, args.folds, args.seed)
-    parts = [make_fold(data, tr, va, args.threads) for tr, va in split]
     if "fold_sigmas" not in state:
         state["fold_sigmas"] = [estimate_sigma(data, tr, base, args) for tr, _ in split]
         state["refit_sigma"] = estimate_sigma(data, learn, base, args)
@@ -272,38 +337,44 @@ def run_dataset(data: DatasetArrays, args: SuiteArgs) -> dict[str, TestResult]:
         state["n_test"] = len(test)
         state["split_kind"] = data.spec.split_kind
         write_json(path, state)
-    for part, sigma in zip(parts, state["fold_sigmas"], strict=True):
-        part.sigma = sigma
 
-    done = {(t["method"], tuple(t["tree"]), t["scale"]) for t in state["trials"]}
+    def evaluate(method: str, tree: tuple[int, int, int]) -> CVResult:
+        # Each simultaneous fit owns its matrices and boosters.
+        parts = [
+            make_fold(data, tr, va, args.threads, sigma)
+            for (tr, va), sigma in zip(split, state["fold_sigmas"], strict=True)
+        ]
+        params = dict(
+            base, **split_params(method), **dict(zip(TREE_GRID, tree, strict=True))
+        )
+        return tune_rounds(parts, params, args)
+
+    journal = path.with_suffix(".journal")
+    # A killed Optuna writer can leave its symlink behind. The dataset lock
+    # guarantees that no writer is active when we reopen the journal.
+    writer_lock = journal.with_suffix(".journal.lock")
+    if writer_lock.is_symlink() and writer_lock.readlink() == journal.resolve():
+        writer_lock.unlink()
+    storage = optuna.storages.JournalStorage(
+        optuna.storages.JournalFileStorage(str(journal.resolve()))
+    )
+    study_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    winners: dict[str, Trial] = {}
     for method in METHODS:
-        trial_method = "fission" if method == "fission_tuned" else method
-        scales = SCALES if method == "fission_tuned" else (1.0,)
-        for tree, scale in product(GRID, scales):
-            key = (trial_method, tree, scale)
-            if key in done:
-                continue
-            p = dict(
-                base,
-                **split_params(trial_method),
-                max_depth=tree[0],
-                min_child_weight=tree[1],
-                reg_lambda=tree[2],
-            )
-            trial = tune_rounds(parts, p, scale, args.patience, args.min_improvement)
-            state["trials"].append(
-                dict(method=trial_method, tree=tree, scale=scale, **trial)
-            )
-            write_json(path, state)
-            done.add(key)
-            print(
-                f"{name} {trial_method} {tree} scale={scale:g} CV={trial['cv_loss']:.6g} "
-                f"rounds={trial['rounds']}",
-                flush=True,
-            )
+        study = optuna.create_study(
+            study_name=f"{name}-{method}-{study_id}",
+            direction="minimize",
+            storage=storage,
+            load_if_exists=True,
+        )
+        records = tune_method(method, study, evaluate, args)
+        winners[method] = min(records, key=lambda t: (t["cv_loss"], t["rounds"]))
+        state["trials"] = [
+            t for t in state["trials"] if t["method"] != method
+        ] + records
+        write_json(path, state)
 
-    # Only now use the external test set. Release fold histograms before refitting.
-    del parts, part
+    # Only now use the external test set.
     train = matrix(data, learn, args.threads)
     heldout = matrix(data, test, args.threads, ref=train)
     norm = (
@@ -314,22 +385,12 @@ def run_dataset(data: DatasetArrays, args: SuiteArgs) -> dict[str, TestResult]:
     for method in METHODS:
         if method in state["results"]:
             continue
-        trial_method = "fission" if method == "fission_tuned" else method
-        candidates = [
-            t
-            for t in state["trials"]
-            if t["method"] == trial_method
-            and (method == "fission_tuned" or t["scale"] == 1.0)
-        ]
-        best = min(candidates, key=lambda t: (t["cv_loss"], t["rounds"]))
-        depth, child, reg = best["tree"]
+        best = winners[method]
         p = dict(
             base,
-            **split_params(trial_method),
-            cat_fission_sigma=best["scale"] * state["refit_sigma"],
-            max_depth=depth,
-            min_child_weight=child,
-            reg_lambda=reg,
+            **split_params(method),
+            cat_fission_sigma=state["refit_sigma"],
+            **dict(zip(TREE_GRID, best["tree"], strict=True)),
         )
         model = xgb.train(p, train, num_boost_round=best["rounds"])
         loss = native_loss(model, heldout, best["rounds"] - 1)
@@ -343,15 +404,6 @@ def run_dataset(data: DatasetArrays, args: SuiteArgs) -> dict[str, TestResult]:
         )
         write_json(path, state)
     return state["results"]
-
-
-def benchmark_dataset(name: str, args: SuiteArgs) -> tuple[str, dict[str, float]]:
-    # Arrow has its own pool for reading the prepared dataset.
-    pa.set_cpu_count(args.threads)
-    pipeline = PublicDatasetPipeline(args.cache_dir)
-    with file_lock(args.output / f"{name}.lock"):
-        result = run_dataset(pipeline.ensure(name, offline=args.offline), args)
-    return name, {method: result[method]["test_loss"] for method in METHODS}
 
 
 def check_build() -> None:
@@ -379,6 +431,34 @@ def check_build() -> None:
         )
 
 
+def report_results(scores: dict[str, dict[str, float]], output: Path) -> None:
+    table = pd.DataFrame.from_dict(scores, orient="index")
+    print("\nHeld-out loss (lower is better)")
+    print(table.to_string())
+    table.rename_axis("dataset").to_csv(output / "heldout-loss.csv")
+    comparisons = []
+    for baseline in ("fisher", "onehot"):
+        for method in METHODS:
+            reference, loss = table[baseline], table[method]
+            positive = (reference > 0) & (loss > 0)
+            ratios = loss[positive] / reference[positive]
+            comparisons.append(
+                dict(
+                    baseline=baseline,
+                    method=method,
+                    geometric_mean_loss_ratio=np.exp(np.log(ratios).mean()),
+                    ratio_datasets=len(ratios),
+                    wins=int((loss < reference).sum()),
+                    ties=int((loss == reference).sum()),
+                    losses=int((loss > reference).sum()),
+                )
+            )
+    comparison = pd.DataFrame(comparisons)
+    print("\nPaired held-out comparisons (ratio below 1 favors the method)")
+    print(comparison.to_string(index=False))
+    comparison.to_csv(output / "comparison.csv", index=False)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -395,12 +475,29 @@ def main() -> None:
     parser.add_argument("--folds", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
-        "--threads", type=int, default=4, help="CPU threads per dataset (default: 4)."
+        "--threads", type=int, default=4, help="XGBoost threads per fit (default: 4)."
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        help="Maximum concurrent Optuna trials (default: available CPUs divided by --threads).",
+    )
+    parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=3000,
+        help="Maximum boosting rounds per CV fit (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=len(TREES),
+        help="Maximum tree configurations per method and dataset (default: %(default)s, the full grid).",
     )
     parser.add_argument(
         "--patience",
         type=int,
-        default=50,
+        default=10,
         help="Rounds without meaningful CV improvement.",
     )
     parser.add_argument(
@@ -416,34 +513,34 @@ def main() -> None:
         return
     if (
         args.folds < 2
-        or min(args.threads, args.patience) < 1
+        or (args.jobs is not None and args.jobs < 1)
+        or min(args.threads, args.patience, args.max_rounds, args.trials) < 1
         or not 0 <= args.min_improvement < 1
     ):
         parser.error(
-            "Use folds >= 2, positive patience and threads, and 0 <= min-improvement < 1."
+            "Use folds >= 2, positive jobs, patience, threads, max-rounds and trials, and 0 <= min-improvement < 1."
         )
     check_build()
     with Path(xgb.build_info()["libxgboost"]).open("rb") as lib:
         args.library_sha256 = hashlib.file_digest(lib, "sha256").hexdigest()
     args.output.mkdir(parents=True, exist_ok=True)
     datasets = list(dict.fromkeys(args.datasets))
-    available = cpu_count()  # Honors process affinity and CPU quotas.
-    workers = min(len(datasets), max(1, available // args.threads))
+    if args.jobs is None:
+        available = int(subprocess.check_output(["nproc"], text=True))
+        args.jobs = max(1, available // args.threads)
     print(
-        f"{available} available CPUs; running up to {workers} datasets concurrently "
-        f"with {args.threads} threads each.",
+        f"{args.jobs} concurrent Optuna trials, {args.threads} XGBoost threads per fit.",
         flush=True,
     )
-    with parallel_config(backend="loky", inner_max_num_threads=args.threads):
-        scores = dict(
-            Parallel(n_jobs=workers, batch_size=1)(
-                delayed(benchmark_dataset)(name, args) for name in datasets
-            )
-        )
-    table = pd.DataFrame.from_dict(scores, orient="index")
-    print(table.to_string())
-    print("\nGeometric mean of test loss ratios to Fisher")
-    print(np.exp(np.log(table.div(table["fisher"], axis=0)).mean()).to_string())
+    pipeline = PublicDatasetPipeline(args.cache_dir)
+    scores = {}
+    for name in datasets:
+        with file_lock(args.output / f"{name}.lock"):
+            result = run_dataset(pipeline.ensure(name, offline=args.offline), args)
+        scores[name] = {method: result[method]["test_loss"] for method in METHODS}
+        print(name, scores[name], flush=True)
+
+    report_results(scores, args.output)
 
 
 if __name__ == "__main__":
