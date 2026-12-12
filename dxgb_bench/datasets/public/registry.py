@@ -1337,3 +1337,10 @@ DATASETS["south_german_credit"] = DatasetSpec(
     ),
     prepare=processors._prepare_south_german_credit,
 )
+
+# Dataset variants in the 72-task categorical split benchmark (XGBoost PR #12587).
+CATEGORICAL_SUITE = (
+    *(record[0] for record in _OPENML_CATEGORICAL),
+    *(record[0] for record in _UCI_CATEGORICAL),
+    "south_german_credit",
+)
