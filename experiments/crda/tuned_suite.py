@@ -1,8 +1,7 @@
 """Compare tuned XGBoost, original CRDA and proposed CRDA on public regression data.
 
 From dxgb_bench, run: python experiments/crda/tuned_suite.py --offline
-Install the sibling xgboost checkout's crda/requirements.txt in the benchmark
-environment. Override its location with CRDA_XGBOOST_ROOT if necessary.
+Install experiments/crda/requirements.txt in the benchmark environment.
 
 Each output is a scalar regression problem. Select tree settings and rounds by
 pooled inner-fold RMSE. Reuse the tuned baseline as a fold-local teacher. Tune
@@ -20,8 +19,6 @@ candidate is checkpointed. Reusing --output resumes an identical experiment.
 import argparse
 import hashlib
 import json
-import os
-import sys
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from functools import partial
@@ -43,15 +40,13 @@ from sklearn.model_selection import (
 from dxgb_bench.datasets.public import DATASETS, DEFAULT_CACHE, PublicDatasetPipeline
 from dxgb_bench.datasets.public.storage import file_lock, sha256, write_json
 
-checkout = Path(
-    os.environ.get("CRDA_XGBOOST_ROOT", Path(__file__).resolve().parents[3] / "xgboost")
-)
-if not (checkout / "crda/regression.py").is_file():
-    raise ImportError(
-        "Set CRDA_XGBOOST_ROOT to the XGBoost checkout containing crda/regression.py"
-    )
-sys.path.insert(0, str(checkout))
-from crda import Augmentation, augment_regression, screen_features  # noqa: E402
+if __package__:
+    from ._checkpoint import checkpoint_config
+    from .regression import Augmentation, augment_regression, screen_features
+else:  # Direct execution with python experiments/crda/tuned_suite.py
+    from _checkpoint import checkpoint_config
+    from regression import Augmentation, augment_regression, screen_features
+
 
 SUITE = tuple(name for name, spec in DATASETS.items() if spec.task == "regression")
 METHODS = ("baseline", "original", "proposed")
@@ -456,15 +451,12 @@ def run_dataset(name, args, trees, base, protocol):
             split=data.spec.split_kind,
             seed=seed,
         )
-        signature = hashlib.sha256(
-            json.dumps(config, sort_keys=True).encode()
-        ).hexdigest()
         with file_lock(directory / "run.lock"):
             manifest = directory / "protocol.json"
-            if manifest.exists() and json.loads(manifest.read_text()) != json.loads(
-                json.dumps(config)
-            ):
-                raise ValueError(f"{manifest} belongs to a different protocol")
+            config = checkpoint_config(manifest, config)
+            signature = hashlib.sha256(
+                json.dumps(config, sort_keys=True).encode()
+            ).hexdigest()
             write_json(manifest, config)
             for target, label in enumerate(names):
                 print(
@@ -562,7 +554,7 @@ def main():
     )
     protocol = {
         "runner": sha256(Path(__file__)),
-        "crda": sha256(checkout / "crda/regression.py"),
+        "crda": sha256(Path(__file__).with_name("regression.py")),
         "libxgboost": sha256(Path(xgb.build_info()["libxgboost"])),
         "versions": {
             p: version(p)
