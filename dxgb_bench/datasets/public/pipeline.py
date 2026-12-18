@@ -11,9 +11,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ...filesystem import file_lock, write_json
 from .models import DatasetArrays, DatasetSpec, PreparedDataset
 from .registry import DATASETS
-from .storage import download, file_lock, save_array, save_frame, sha256, write_json
+from .storage import download, save_array, save_frame, sha256
 
 
 def default_cache_dir() -> Path:

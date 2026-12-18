@@ -2,42 +2,19 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import http.client
-import json
 import time
 import urllib.request
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from ...filesystem import file_lock
+
 DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 USER_AGENT = "dxgb-bench-public-datasets/1.0"
-
-
-@contextmanager
-def file_lock(path: Path) -> Iterator[None]:
-    """Serialize processes sharing a dataset cache."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
-def write_json(path: Path, value: Any) -> None:
-    """Atomically write JSON metadata."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
 
 
 def save_array(path: Path, array: np.ndarray) -> None:
