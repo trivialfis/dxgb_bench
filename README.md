@@ -1,5 +1,8 @@
 Some scripts for running benchmarks with XGBoost.
 
+See the [`dxgb_bench.tuning` quick start](scripts/tuning.py) to compare XGBoost
+methods on the same folds and hyperparameter configurations.
+
 Container image
 ---------------
 From the repository root, run

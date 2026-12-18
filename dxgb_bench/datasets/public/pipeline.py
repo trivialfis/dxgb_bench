@@ -270,7 +270,16 @@ class PublicDatasetPipeline:
         with file_lock(lock):
             return self._load(name)
 
-    def _load(self, name: str) -> DatasetArrays:
+    def load_index(
+        self, name: str
+    ) -> tuple[dict[str, Any], Path, np.ndarray, np.ndarray | None]:
+        """Read metadata, feature path, labels and split without loading the features."""
+        with file_lock(self.dataset_dir(name) / ".prepare.lock"):
+            return self._load_index(name)
+
+    def _load_index(
+        self, name: str
+    ) -> tuple[dict[str, Any], Path, np.ndarray, np.ndarray | None]:
         spec = self.spec(name)
         directory = self.dataset_dir(name)
         required = [directory / "metadata.json", directory / "y.npy"]
@@ -309,19 +318,26 @@ class PublicDatasetPipeline:
                     f"{name}: cache metadata {key!r} does not match the registry"
                 )
 
-        frame_path = directory / "X.parquet"
-        array_path = directory / "X.npy"
-        if frame_path.is_file():
-            X: np.ndarray | pd.DataFrame = pd.read_parquet(frame_path)
-            for column in metadata["categorical_features"]:
-                X[column] = X[column].astype("category")
-            X = _normalize_categories(X, name)
-        elif array_path.is_file():
-            X = np.load(array_path, mmap_mode="r", allow_pickle=False)
-        else:
+        features = directory / "X.parquet"
+        if not features.is_file():
+            features = directory / "X.npy"
+        if not features.is_file():
             raise FileNotFoundError(f"Prepared features for {name} are missing")
         y = np.load(required[1], mmap_mode="r", allow_pickle=False)
         split = self._load_optional_array(directory, metadata, "split")
+        return metadata, features, y, split
+
+    def _load(self, name: str) -> DatasetArrays:
+        spec = self.spec(name)
+        directory = self.dataset_dir(name)
+        metadata, features, y, split = self._load_index(name)
+        if features.suffix == ".parquet":
+            X: np.ndarray | pd.DataFrame = pd.read_parquet(features)
+            for column in metadata["categorical_features"]:
+                X[column] = X[column].astype("category")
+            X = _normalize_categories(X, name)
+        else:
+            X = np.load(features, mmap_mode="r", allow_pickle=False)
         strata = self._load_optional_array(directory, metadata, "strata")
         groups = self._load_optional_array(directory, metadata, "groups")
         prepared = PreparedDataset(
